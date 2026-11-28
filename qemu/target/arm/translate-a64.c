@@ -1626,9 +1626,27 @@ static void handle_hint(DisasContext *s, uint32_t insn,
     }
 }
 
+static void gen_embedder_exclusive(DisasContext *s, TCGv_i32 result,
+                                   TCGv_i64 address, unsigned size, uint32_t operation)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv_i32 width = tcg_const_i32(tcg_ctx, size);
+    TCGv_i32 op = tcg_const_i32(tcg_ctx, operation);
+    gen_helper_embedder_exclusive(tcg_ctx, result, tcg_ctx->cpu_env,
+                                  address, width, op);
+    tcg_temp_free_i32(tcg_ctx, width);
+    tcg_temp_free_i32(tcg_ctx, op);
+}
+
 static void gen_clrex(DisasContext *s, uint32_t insn)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    if (s->uc->embedder_a64_exclusive) {
+        TCGv_i32 ignored = tcg_temp_new_i32(tcg_ctx);
+        gen_embedder_exclusive(s, ignored, tcg_ctx->cpu_exclusive_addr, 0,
+                               UC_EMBEDDER_EXCLUSIVE_CLEAR);
+        tcg_temp_free_i32(tcg_ctx, ignored);
+    }
     tcg_gen_movi_i64(tcg_ctx, tcg_ctx->cpu_exclusive_addr, -1);
 }
 
@@ -2499,6 +2517,12 @@ static void gen_load_exclusive(DisasContext *s, int rt, int rt2,
     int idx = get_mem_index(s);
     MemOp memop = s->be_data;
 
+    TCGv_i64 reserved_addr = addr;
+    if (s->uc->embedder_a64_exclusive) {
+        reserved_addr = tcg_temp_new_i64(tcg_ctx);
+        tcg_gen_mov_i64(tcg_ctx, reserved_addr, addr);
+    }
+
     g_assert(size <= 3);
     if (is_pair) {
         g_assert(size >= 2);
@@ -2533,7 +2557,14 @@ static void gen_load_exclusive(DisasContext *s, int rt, int rt2,
         tcg_gen_qemu_ld_i64(tcg_ctx, tcg_ctx->cpu_exclusive_val, addr, idx, memop);
         tcg_gen_mov_i64(tcg_ctx, cpu_reg(s, rt), tcg_ctx->cpu_exclusive_val);
     }
-    tcg_gen_mov_i64(tcg_ctx, tcg_ctx->cpu_exclusive_addr, addr);
+    tcg_gen_mov_i64(tcg_ctx, tcg_ctx->cpu_exclusive_addr, reserved_addr);
+    if (s->uc->embedder_a64_exclusive) {
+        TCGv_i32 ignored = tcg_temp_new_i32(tcg_ctx);
+        gen_embedder_exclusive(s, ignored, reserved_addr, 1u << (size + is_pair),
+                               UC_EMBEDDER_EXCLUSIVE_LOAD);
+        tcg_temp_free_i32(tcg_ctx, ignored);
+        tcg_temp_free_i64(tcg_ctx, reserved_addr);
+    }
 }
 
 static void gen_store_exclusive(DisasContext *s, int rd, int rt, int rt2,
@@ -2556,7 +2587,16 @@ static void gen_store_exclusive(DisasContext *s, int rd, int rt, int rt2,
     TCGLabel *done_label = gen_new_label(tcg_ctx);
     TCGv_i64 tmp;
 
-    tcg_gen_brcond_i64(tcg_ctx, TCG_COND_NE, addr, tcg_ctx->cpu_exclusive_addr, fail_label);
+    if (s->uc->embedder_a64_exclusive) {
+        TCGv_i32 allowed = tcg_temp_new_i32(tcg_ctx);
+        gen_embedder_exclusive(s, allowed, addr, 1u << (size + is_pair),
+                               UC_EMBEDDER_EXCLUSIVE_CHECK);
+        tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_EQ, allowed, 0, fail_label);
+        tcg_temp_free_i32(tcg_ctx, allowed);
+    } else {
+        tcg_gen_brcond_i64(tcg_ctx, TCG_COND_NE, addr,
+                           tcg_ctx->cpu_exclusive_addr, fail_label);
+    }
 
     tmp = tcg_temp_new_i64(tcg_ctx);
     if (is_pair) {
@@ -2600,12 +2640,28 @@ static void gen_store_exclusive(DisasContext *s, int rd, int rt, int rt2,
         tcg_gen_setcond_i64(tcg_ctx, TCG_COND_NE, tmp, tmp, tcg_ctx->cpu_exclusive_val);
     }
     tcg_gen_mov_i64(tcg_ctx, cpu_reg(s, rd), tmp);
+    if (s->uc->embedder_a64_exclusive && (tb_cflags(s->base.tb) & CF_PARALLEL)) {
+        // A host CAS bypasses ordinary store hooks.
+        TCGLabel *no_write = gen_new_label(tcg_ctx);
+        tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_NE, tmp, 0, no_write);
+        TCGv_i32 ignored = tcg_temp_new_i32(tcg_ctx);
+        gen_embedder_exclusive(s, ignored, tcg_ctx->cpu_exclusive_addr,
+                               1u << (size + is_pair), UC_EMBEDDER_EXCLUSIVE_WRITTEN);
+        tcg_temp_free_i32(tcg_ctx, ignored);
+        gen_set_label(tcg_ctx, no_write);
+    }
     tcg_temp_free_i64(tcg_ctx, tmp);
     tcg_gen_br(tcg_ctx, done_label);
 
     gen_set_label(tcg_ctx, fail_label);
     tcg_gen_movi_i64(tcg_ctx, cpu_reg(s, rd), 1);
     gen_set_label(tcg_ctx, done_label);
+    if (s->uc->embedder_a64_exclusive) {
+        TCGv_i32 ignored = tcg_temp_new_i32(tcg_ctx);
+        gen_embedder_exclusive(s, ignored, tcg_ctx->cpu_exclusive_addr, 0,
+                               UC_EMBEDDER_EXCLUSIVE_CLEAR);
+        tcg_temp_free_i32(tcg_ctx, ignored);
+    }
     tcg_gen_movi_i64(tcg_ctx, tcg_ctx->cpu_exclusive_addr, -1);
 }
 

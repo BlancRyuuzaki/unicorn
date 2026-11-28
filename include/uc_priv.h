@@ -599,6 +599,8 @@ struct uc_struct {
     // never reports, so a code watch reacts only to stores that changed code.
     void (*embedder_code_store)(void *user, uint64_t address, int size);
     void *embedder_code_store_user;
+    uc_embedder_exclusive_t embedder_a64_exclusive;
+    void *embedder_a64_exclusive_user;
     uc_embedder_code_span_t embedder_backing_watched;
     uc_embedder_code_span_t embedder_backing_translated;
     uc_embedder_backing_store_t embedder_backing_store;

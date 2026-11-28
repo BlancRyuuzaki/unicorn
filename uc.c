@@ -3296,6 +3296,21 @@ static void embedder_flush_tlb_flags(struct uc_struct *uc)
 }
 
 UNICORN_EXPORT
+uc_err uc_embedder_set_a64_exclusive(uc_engine *uc, uc_embedder_exclusive_t callback,
+                                     void *user)
+{
+    if (uc->arch != UC_ARCH_ARM64 || uc->nested_level != 0) {
+        return UC_ERR_ARG;
+    }
+    UC_INIT(uc);
+    uc->embedder_a64_exclusive = callback;
+    uc->embedder_a64_exclusive_user = user;
+    uc->tb_flush(uc);
+    restore_jit_state(uc);
+    return UC_ERR_OK;
+}
+
+UNICORN_EXPORT
 uc_err uc_embedder_set_code_tracking(uc_engine *uc,
                                       uc_embedder_code_span_t watched,
                                       uc_embedder_code_span_t translated,

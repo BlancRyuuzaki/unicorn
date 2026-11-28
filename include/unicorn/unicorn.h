@@ -1501,6 +1501,19 @@ uc_err uc_embedder_tlbi_ack(uc_engine *uc, uint32_t abi, uint64_t owner,
 UNICORN_EXPORT
 uc_err uc_embedder_invalidate_backing(uc_engine *uc, const void *host,
                                       size_t size);
+/* Join an AArch64 exclusive domain. The callback returns whether a
+ * store-exclusive may try its native compare-and-swap. */
+enum uc_embedder_exclusive_op {
+    UC_EMBEDDER_EXCLUSIVE_CLEAR = 0,
+    UC_EMBEDDER_EXCLUSIVE_LOAD,
+    UC_EMBEDDER_EXCLUSIVE_CHECK,
+    UC_EMBEDDER_EXCLUSIVE_WRITTEN,
+};
+typedef bool (*uc_embedder_exclusive_t)(void *user, uint64_t physical,
+                                        size_t size, uint32_t operation);
+UNICORN_EXPORT
+uc_err uc_embedder_set_a64_exclusive(uc_engine *uc, uc_embedder_exclusive_t callback,
+                                     void *user);
 /* Code tracking for serialized engines sharing RAM. The page predicate takes
  * a backing span at TLB fill. The translation callback returns true if the
  * span added watches. The store callback reports completed writes, or the
