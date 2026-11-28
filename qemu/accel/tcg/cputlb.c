@@ -788,9 +788,11 @@ void tlb_reset_dirty_by_vaddr(CPUState *cpu, target_ulong start1, target_ulong l
 
 /* Called with tlb_c.lock held */
 static inline void tlb_set_dirty1_locked(CPUTLBEntry *tlb_entry,
+                                         const CPUIOTLBEntry *iotlb_entry,
                                          target_ulong vaddr)
 {
-    if (tlb_entry->addr_write == (vaddr | TLB_NOTDIRTY)) {
+    if (tlb_entry->addr_write == (vaddr | TLB_NOTDIRTY) &&
+        !iotlb_entry->embedder_code) {
         tlb_entry->addr_write = vaddr;
     }
 }
@@ -809,13 +811,16 @@ void tlb_set_dirty(CPUState *cpu, target_ulong vaddr)
 
     vaddr &= TARGET_PAGE_MASK;
     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
-        tlb_set_dirty1_locked(tlb_entry(env, mmu_idx, vaddr), vaddr);
+        uintptr_t index = tlb_index(env, mmu_idx, vaddr);
+        tlb_set_dirty1_locked(tlb_entry(env, mmu_idx, vaddr),
+                              &env_tlb(env)->d[mmu_idx].iotlb[index], vaddr);
     }
 
     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
+        CPUTLBDesc *desc = &env_tlb(env)->d[mmu_idx];
         int k;
         for (k = 0; k < CPU_VTLB_SIZE; k++) {
-            tlb_set_dirty1_locked(&env_tlb(env)->d[mmu_idx].vtable[k], vaddr);
+            tlb_set_dirty1_locked(&desc->vtable[k], &desc->viotlb[k], vaddr);
         }
     }
 }
@@ -1011,9 +1016,7 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
                              hwaddr paddr, MemTxAttrs attrs, int prot,
                              int mmu_idx, target_ulong size)
 {
-#ifdef TARGET_ARM
     struct uc_struct *uc = cpu->uc;
-#endif
     CPUArchState *env = cpu->env_ptr;
     CPUTLB *tlb = env_tlb(env);
     CPUTLBDesc *desc = &tlb->d[mmu_idx];
@@ -1027,7 +1030,7 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
     target_ulong vaddr_page;
     int asidx = cpu_asidx_from_attrs(cpu, attrs);
     int wp_flags;
-    bool is_ram;
+    bool is_ram, tracked = false;
 
     // assert_cpu_is_self(cpu);
 
@@ -1108,6 +1111,14 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
                     write_address |= TLB_NOTDIRTY;
                 }
             }
+            if (!section->readonly && cpu->uc->embedder_backing_watched) {
+                JIT_CALLBACK_GUARD_VAR(tracked, cpu->uc->embedder_backing_watched(
+                    cpu->uc->embedder_code_tracking_user,
+                    (const void *)addend, TARGET_PAGE_SIZE));
+                if (tracked) {
+                    write_address |= TLB_NOTDIRTY;
+                }
+            }
         }
     } else {
         /* I/O or ROMD */
@@ -1167,6 +1178,7 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
      */
     desc->iotlb[index].addr = iotlb - vaddr_page;
     desc->iotlb[index].attrs = attrs;
+    desc->iotlb[index].embedder_code = tracked;
 
     /* Now calculate the new entry */
     tn.addend = addend - vaddr_page;
@@ -1511,11 +1523,20 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
     // - have memory hooks installed
     // - or doing snapshot
     // , then never clean the tlb
-    if (!(!mr || (tlbe->addr_write != -1 && mr->priority < cpu->uc->snapshot_level)) &&
+    if (!iotlbentry->embedder_code &&
+            !(!mr || (tlbe->addr_write != -1 && mr->priority < cpu->uc->snapshot_level)) &&
             !(tlbe->addr_code != -1) &&
             !uc_mem_hook_installed(cpu->uc, tlbe->paddr | (mem_vaddr & ~TARGET_PAGE_MASK))) {
         tlb_set_dirty(cpu, mem_vaddr);
     }
+}
+
+static inline void embedder_report_backing_store(struct uc_struct *uc,
+                                                 const void *host, size_t size,
+                                                 bool completed)
+{
+    JIT_CALLBACK_GUARD(uc->embedder_backing_store(
+        uc->embedder_code_tracking_user, host, size, completed));
 }
 
 /*
@@ -1593,6 +1614,10 @@ void *probe_access(CPUArchState *env, target_ulong addr, int size,
         /* Handle clean RAM pages.  */
         if (tlb_addr & TLB_NOTDIRTY) {
             notdirty_write(env_cpu(env), addr, size, iotlbentry, retaddr, entry);
+        }
+        if (access_type == MMU_DATA_STORE && iotlbentry->embedder_code) {
+            embedder_report_backing_store(env->uc, (void *)((uintptr_t)addr + entry->addend),
+                                          size, false);
         }
     }
 
@@ -1700,7 +1725,8 @@ void *tlb_vaddr_to_host(CPUArchState *env, abi_ptr addr,
 /* Probe for a read-modify-write atomic operation.  Do not allow unaligned
  * operations, or io operations to proceed.  Return the host address.  */
 static void *atomic_mmu_lookup(CPUArchState *env, target_ulong addr,
-                               TCGMemOpIdx oi, uintptr_t retaddr)
+                               TCGMemOpIdx oi, uintptr_t retaddr,
+                               bool *tracked)
 {
 #ifdef TARGET_ARM
     struct uc_struct *uc = env->uc;
@@ -1763,9 +1789,11 @@ static void *atomic_mmu_lookup(CPUArchState *env, target_ulong addr,
 
     hostaddr = (void *)((uintptr_t)addr + tlbe->addend);
 
+    *tracked = false;
     if (unlikely(tlb_addr & TLB_NOTDIRTY)) {
-        notdirty_write(env_cpu(env), addr, 1 << s_bits,
-                       &env_tlb(env)->d[mmu_idx].iotlb[index], retaddr, tlbe);
+        CPUIOTLBEntry *iotlbentry = &env_tlb(env)->d[mmu_idx].iotlb[index];
+        notdirty_write(env_cpu(env), addr, 1 << s_bits, iotlbentry, retaddr, tlbe);
+        *tracked = iotlbentry->embedder_code;
     }
 
     return hostaddr;
@@ -2707,6 +2735,9 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
         } else {
             store_memop(haddr, val, op);
         }
+        if (iotlbentry->embedder_code) {
+            embedder_report_backing_store(uc, haddr, size, true);
+        }
         return;
     }
 
@@ -2913,9 +2944,15 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
 #define EXTRA_ARGS     , TCGMemOpIdx oi, uintptr_t retaddr
 #define ATOMIC_NAME(X) \
     HELPER(glue(glue(glue(atomic_ ## X, SUFFIX), END), _mmu))
-#define ATOMIC_MMU_DECLS
-#define ATOMIC_MMU_LOOKUP atomic_mmu_lookup(env, addr, oi, retaddr)
+#define ATOMIC_MMU_DECLS bool tracked
+#define ATOMIC_MMU_LOOKUP atomic_mmu_lookup(env, addr, oi, retaddr, &tracked)
 #define ATOMIC_MMU_CLEANUP
+#define ATOMIC_STORE_COMPLETE()                                     \
+    do {                                                            \
+        if (tracked) {                                              \
+            embedder_report_backing_store(env->uc, haddr, DATA_SIZE, true); \
+        }                                                           \
+    } while (0)
 #define ATOMIC_MMU_IDX   get_mmuidx(oi)
 
 #define DATA_SIZE 1
@@ -2944,7 +2981,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
 #undef ATOMIC_MMU_LOOKUP
 #define EXTRA_ARGS         , TCGMemOpIdx oi
 #define ATOMIC_NAME(X)     HELPER(glue(glue(atomic_ ## X, SUFFIX), END))
-#define ATOMIC_MMU_LOOKUP  atomic_mmu_lookup(env, addr, oi, GETPC())
+#define ATOMIC_MMU_LOOKUP  atomic_mmu_lookup(env, addr, oi, GETPC(), &tracked)
 
 #define DATA_SIZE 1
 #include "atomic_template.h"

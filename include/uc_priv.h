@@ -599,6 +599,10 @@ struct uc_struct {
     // never reports, so a code watch reacts only to stores that changed code.
     void (*embedder_code_store)(void *user, uint64_t address, int size);
     void *embedder_code_store_user;
+    uc_embedder_code_span_t embedder_backing_watched;
+    uc_embedder_code_span_t embedder_backing_translated;
+    uc_embedder_backing_store_t embedder_backing_store;
+    void *embedder_code_tracking_user;
     // embedder: a store covering translated bytes restarts as its own block, so
     // the instructions after it in its block, translated from the old bytes,
     // do not run.

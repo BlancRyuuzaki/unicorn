@@ -1501,6 +1501,23 @@ uc_err uc_embedder_tlbi_ack(uc_engine *uc, uint32_t abi, uint64_t owner,
 UNICORN_EXPORT
 uc_err uc_embedder_invalidate_backing(uc_engine *uc, const void *host,
                                       size_t size);
+/* Code tracking for serialized engines sharing RAM. The page predicate takes
+ * a backing span at TLB fill. The translation callback returns true if the
+ * span added watches. The store callback reports completed writes, or the
+ * footprint of a direct access that may write when completed is false.
+ * Call sync when a peer has added watches since this engine last ran. */
+typedef bool (*uc_embedder_code_span_t)(void *user, const void *backing,
+                                        size_t size);
+typedef void (*uc_embedder_backing_store_t)(void *user, const void *backing,
+                                            size_t size, bool completed);
+UNICORN_EXPORT
+uc_err uc_embedder_set_code_tracking(uc_engine *uc,
+                                      uc_embedder_code_span_t watched,
+                                      uc_embedder_code_span_t translated,
+                                      uc_embedder_backing_store_t store,
+                                      void *user);
+UNICORN_EXPORT
+uc_err uc_embedder_sync_code_tracking(uc_engine *uc);
 UNICORN_EXPORT
 uc_err uc_embedder_set_guard_diagnostics(uc_engine *uc, bool enabled);
 UNICORN_EXPORT

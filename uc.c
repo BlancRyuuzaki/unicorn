@@ -3295,6 +3295,36 @@ static void embedder_flush_tlb_flags(struct uc_struct *uc)
     uc->embedder_keep_code_caches = false;
 }
 
+UNICORN_EXPORT
+uc_err uc_embedder_set_code_tracking(uc_engine *uc,
+                                      uc_embedder_code_span_t watched,
+                                      uc_embedder_code_span_t translated,
+                                      uc_embedder_backing_store_t store,
+                                      void *user)
+{
+    if ((watched || translated || store) && !(watched && translated && store)) {
+        return UC_ERR_ARG;
+    }
+    UC_INIT(uc);
+    uc->embedder_backing_watched = watched;
+    uc->embedder_backing_translated = translated;
+    uc->embedder_backing_store = store;
+    uc->embedder_code_tracking_user = user;
+    uc->tb_flush(uc);
+    embedder_flush_tlb_flags(uc);
+    restore_jit_state(uc);
+    return UC_ERR_OK;
+}
+
+UNICORN_EXPORT
+uc_err uc_embedder_sync_code_tracking(uc_engine *uc)
+{
+    UC_INIT(uc);
+    embedder_flush_tlb_flags(uc);
+    restore_jit_state(uc);
+    return UC_ERR_OK;
+}
+
 // embedder: skip the guest-PC restore before memory-write hooks. Callers whose
 // write hooks never read the PC avoid a TB lookup per hooked store.
 UNICORN_EXPORT

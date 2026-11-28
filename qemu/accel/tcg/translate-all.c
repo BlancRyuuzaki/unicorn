@@ -1917,9 +1917,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
                               target_ulong pc, target_ulong cs_base,
                               uint32_t flags, int cflags)
 {
-#ifdef TARGET_ARM
     struct uc_struct *uc = cpu->uc;
-#endif
     TCGContext *tcg_ctx = cpu->uc->tcg_ctx;
     CPUArchState *env = cpu->env_ptr;
     TranslationBlock *tb, *existing_tb;
@@ -2093,6 +2091,27 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
         return existing_tb;
     }
     tcg_tb_insert(tcg_ctx, tb);
+    if (uc->embedder_backing_translated && phys_pc != (tb_page_addr_t)-1) {
+        size_t first = MIN(tb->size, TARGET_PAGE_SIZE - (pc & ~TARGET_PAGE_MASK));
+        bool new_watch = false;
+        JIT_CALLBACK_GUARD_VAR(new_watch, uc->embedder_backing_translated(
+            uc->embedder_code_tracking_user,
+            qemu_map_ram_ptr(uc, NULL, phys_pc), first));
+        if (phys_page2 != (tb_page_addr_t)-1) {
+            bool second_watch = false;
+            JIT_CALLBACK_GUARD_VAR(second_watch, uc->embedder_backing_translated(
+                uc->embedder_code_tracking_user,
+                qemu_map_ram_ptr(uc, NULL, phys_page2), tb->size - first));
+            new_watch |= second_watch;
+        }
+        if (new_watch) {
+            /* Other virtual mappings of the same backing may already have
+               writable TLB entries. Keep the code caches when rearming. */
+            uc->embedder_keep_code_caches = true;
+            tlb_flush(cpu);
+            uc->embedder_keep_code_caches = false;
+        }
+    }
     uc_embedder_translation_timing_complete(
         cpu, translation_timing_enabled, translation_start_ns, tb);
     uc_embedder_perf_map_record((uintptr_t)gen_code_buf, (size_t)gen_code_size,
