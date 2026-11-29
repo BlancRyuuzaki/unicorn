@@ -1501,6 +1501,11 @@ uc_err uc_embedder_tlbi_ack(uc_engine *uc, uint32_t abi, uint64_t owner,
 UNICORN_EXPORT
 uc_err uc_embedder_invalidate_backing(uc_engine *uc, const void *host,
                                       size_t size);
+/* Retire an instruction emulated by an AArch64 replacement hook. The hook
+ * must run on the engine thread at the supplied PC. A native pause after the
+ * hook must resume at the following instruction, even if the block exits. */
+UNICORN_EXPORT
+uc_err uc_embedder_retire_a64_replacement(uc_engine *uc, uint64_t address);
 /* Join an AArch64 exclusive domain. The callback returns whether a
  * store-exclusive may try its native compare-and-swap. */
 enum uc_embedder_exclusive_op {

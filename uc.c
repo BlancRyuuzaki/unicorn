@@ -1251,6 +1251,7 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
 #endif
     }
     uc->skip_sync_pc_on_exit = false;
+    uc->embedder_a64_replacement_retired = false;
     uc->stop_request = false;
 
     // embedder: a pause requested through uc_emu_request_pause that raced this
@@ -3293,6 +3294,18 @@ static void embedder_flush_tlb_flags(struct uc_struct *uc)
     uc->embedder_keep_code_caches = true;
     uc->tcg_flush_tlb(uc);
     uc->embedder_keep_code_caches = false;
+}
+
+UNICORN_EXPORT
+uc_err uc_embedder_retire_a64_replacement(uc_engine *uc, uint64_t address)
+{
+    if (uc->arch != UC_ARCH_ARM64 || !uc->nested_level ||
+        !uc->embedder_insn_filter || (address & 3) || uc->get_pc(uc) != address) {
+        return UC_ERR_ARG;
+    }
+    uc->set_pc(uc, address + 4);
+    uc->embedder_a64_replacement_retired = true;
+    return UC_ERR_OK;
 }
 
 UNICORN_EXPORT

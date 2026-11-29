@@ -564,6 +564,7 @@ struct uc_struct {
     bool thread_executable_entry;
     bool current_executable;
     bool skip_sync_pc_on_exit;
+    bool embedder_a64_replacement_retired;
     // embedder: do not restore the guest PC before UC_HOOK_MEM_WRITE callbacks
     bool embedder_write_hook_no_pc_sync;
     bool embedder_preserve_tlb;

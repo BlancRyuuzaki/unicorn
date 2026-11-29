@@ -199,6 +199,8 @@ void HELPER(exit_atomic)(CPUArchState *env)
 
 void HELPER(check_exit_request)(void *p, uint32_t in_delay_slot) {
     uc_engine *uc = p;
+    bool retired = uc->embedder_a64_replacement_retired;
+    uc->embedder_a64_replacement_retired = false;
 
     // embedder: the block hook asked for this block with fewer instructions. A
     // pending exit wins; the block is then reconsidered when execution resumes.
@@ -229,7 +231,7 @@ void HELPER(check_exit_request)(void *p, uint32_t in_delay_slot) {
         // unwind normally through cpu_tb_exec (including its I/O/JIT cleanup).
         // Return unchained: a code-hook PC write must not be overwritten by
         // synchronize_from_tb, and a retry must not trigger icount refill.
-        if (!uc->skip_sync_pc_on_exit) {
+        if (!uc->skip_sync_pc_on_exit && !retired) {
             cpu_restore_state(uc->cpu, GETPC(), true);
         }
         uc->skip_sync_pc_on_exit = false;
@@ -247,7 +249,7 @@ void HELPER(check_exit_request)(void *p, uint32_t in_delay_slot) {
         }
         uc->cpu->tcg_exit_req = 0;
 
-        if (uc->skip_sync_pc_on_exit) {
+        if (uc->skip_sync_pc_on_exit || retired) {
             uc->embedder_exit_site = UC_EXIT_CHECK_NO_SYNC;
             uc->skip_sync_pc_on_exit = false;
             cpu_loop_exit(uc->cpu);
