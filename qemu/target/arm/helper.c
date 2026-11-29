@@ -11890,6 +11890,9 @@ static uint32_t rebuild_hflags_a64(CPUARMState *env, int el, int fp_el,
         }
     }
 
+    if (el == 1 && (arm_hcr_el2_eff(env) & HCR_TSW)) {
+        FIELD_DP32(flags, TBFLAG_A64, TSW, 1, flags);
+    }
     return rebuild_hflags_common(env, fp_el, mmu_idx, flags);
 }
 

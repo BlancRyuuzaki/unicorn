@@ -1923,6 +1923,23 @@ static void may_gen_set_label(DisasContext *s, TCGLabel *label) {
     }
 }
 
+/*
+ * Unicorn has no data cache. Set/way operations still trap at EL0 or
+ * when HCR_EL2.TSW is effective. These permissions are part of the TB key.
+ */
+static bool cache_setway_nop(DisasContext *s, uint32_t insn)
+{
+    switch (insn & 0xffffffe0u) {
+    case 0xd5087640u: /* DC ISW */
+    case 0xd5087a40u: /* DC CSW */
+    case 0xd5087e40u: /* DC CISW */
+        return s->current_el != 0 &&
+               !FIELD_EX32(s->base.tb->flags, TBFLAG_A64, TSW);
+    default:
+        return false;
+    }
+}
+
 /* MRS - move from system register
  * MSR (register) - move to system register
  * SYS
@@ -2007,7 +2024,8 @@ static void handle_sys(DisasContext *s, uint32_t insn, bool isread,
         return;
     }
 
-    if (ri->accessfn) {
+    if (ri->accessfn &&
+        !(ri->type == ARM_CP_NOP && cache_setway_nop(s, insn))) {
         /* Emit code to perform further access permissions checks at
          * runtime; this may result in an exception.
          */
@@ -14680,6 +14698,33 @@ static bool btype_destination_ok(uint32_t insn, bool bt, int btype)
     return false;
 }
 
+/* Blocks with only local register effects may execute between peer grants.
+ * Admit individual architectural encodings with no memory access, observer,
+ * barrier, exception or change to the active translation regime.
+ */
+static bool private_a64_insn(DisasContext *s, uint32_t insn)
+{
+    if (insn == 0xd503201fu ||                         /* NOP */
+        (insn & 0x7c000000u) == 0x14000000u ||         /* B, BL */
+        (insn & 0xff000010u) == 0x54000000u ||         /* B.cond */
+        (insn & 0x7e000000u) == 0x34000000u ||         /* CBZ, CBNZ */
+        (insn & 0x7e000000u) == 0x36000000u ||         /* TBZ, TBNZ */
+        (insn & 0x1f800000u) == 0x11000000u) {        /* ADD/SUB immediate */
+        return true;
+    }
+    bool valid_shift = (insn & 0x80008000u) != 0x00008000u;
+    if (valid_shift) {
+        if ((insn & 0x1f000000u) == 0x0a000000u) {     /* logical shifted */
+            return true;
+        }
+        if ((insn & 0x1f200000u) == 0x0b000000u &&    /* ADD/SUB shifted */
+            extract32(insn, 22, 2) != 3) {
+            return true;
+        }
+    }
+    return cache_setway_nop(s, insn) && s->uc->hook[UC_HOOK_INSN_IDX].head == NULL;
+}
+
 /* C3.1 A64 instruction index by encoding */
 static void disas_a64_insn(CPUARMState *env, DisasContext *s)
 {
@@ -14694,6 +14739,11 @@ static void disas_a64_insn(CPUARMState *env, DisasContext *s)
     s->uc->embedder_insn_decision = s->uc->embedder_insn_filter
         ? s->uc->embedder_insn_filter(s->uc->embedder_filter_user,
                                      s->pc_curr, insn) : 1;
+    if (s->base.embedder_private_block &&
+        ((s->uc->embedder_insn_decision & 3) != 0 ||
+         !private_a64_insn(s, insn))) {
+        s->base.embedder_private_block = false;
+    }
 
     // Unicorn: trace this instruction on request
     if ((s->uc->embedder_insn_decision & 3) != 0 &&
@@ -14861,6 +14911,8 @@ static void aarch64_tr_init_disas_context(DisasContextBase *dcbase,
     dc->pstate_ss = FIELD_EX32(tb_flags, TBFLAG_ANY, PSTATE_SS);
     dc->is_ldex = false;
     dc->debug_target_el = FIELD_EX32(tb_flags, TBFLAG_ANY, DEBUG_TARGET_EL);
+    dcbase->embedder_private_block = uc->embedder_insn_filter &&
+        !dcbase->singlestep_enabled && !dc->ss_active && !dc->btype;
 
     /* Bound the number of insns to execute to those left on the page.  */
 #ifdef _MSC_VER
@@ -14896,6 +14948,7 @@ static bool aarch64_tr_breakpoint_check(DisasContextBase *dcbase, CPUState *cpu,
 {
     DisasContext *dc = container_of(dcbase, DisasContext, base);
     TCGContext *tcg_ctx = dc->uc->tcg_ctx;
+    dcbase->embedder_private_block = false;
 
     if (bp->flags & BP_CPU) {
         gen_a64_set_pc_im(tcg_ctx, dc->base.pc_next);
@@ -14924,6 +14977,7 @@ static void aarch64_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
     // Unicorn: end address tells us to stop emulation
     if (uc_addr_is_exit(dc->uc, dcbase->pc_next)) {
         // imitate WFI instruction to halt emulation
+        dcbase->embedder_private_block = false;
         dcbase->is_jmp = DISAS_WFI;
     } else {
         if (dc->ss_active && !dc->pstate_ss) {

@@ -2327,10 +2327,10 @@ static void uc_tracecode_hooks(int32_t size, uc_hook_idx index, void *handle,
     // needs the embedder's own settlement.
     if (index == UC_HOOK_BLOCK_IDX && (size & 0x40000000) &&
         uc->embedder_acct.enabled == 1) {
-        int64_t count = (size & 0x3fffffff) >> 2;
+        int64_t count = (size & 0x1fffffff) >> 2;
         if (uc->embedder_acct.budget >= count &&
             address >= 0 &&
-            (uint64_t)address + (size & 0x3fffffff) <= (UINT64_C(1) << 32)) {
+            (uint64_t)address + (size & 0x1fffffff) <= (UINT64_C(1) << 32)) {
             uc->embedder_acct.budget -= count;
             uc->embedder_acct.ring[uc->embedder_acct.head++ & uc->embedder_acct.mask] =
                 ((uint64_t)(uint32_t)address << 32) | (uint64_t)count;

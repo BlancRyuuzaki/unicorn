@@ -42,6 +42,7 @@ void translator_loop_temp_check(DisasContextBase *db)
  */
 struct EmbedderBlockGuard {
     TCGOp *fast;
+    TCGOp *allow_private;
     TCGOp *slow_reason;
     TCGOp *classifier_sample_pc;
     TCGOp *classifier_sample_word;
@@ -306,6 +307,18 @@ static void gen_embedder_block_guard(TCGContext *tcg_ctx,
             tcg_temp_free_i64(tcg_ctx, thumb_page);
         }
     } else {
+        TCGLabel *check_budget = gen_new_label(tcg_ctx);
+        if (uc->arch == UC_ARCH_ARM64) {
+            TCGLabel *check_mode = gen_new_label(tcg_ctx);
+            TCGv_i32 private_block = tcg_const_i32(tcg_ctx, 0);
+            guard->allow_private = tcg_last_op(tcg_ctx);
+            tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_EQ, private_block, 0,
+                              check_mode);
+            /* Mode 5 is a coarse budget for locally executing A64 blocks. */
+            tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_EQ, enabled, 5, check_budget);
+            gen_set_label(tcg_ctx, check_mode);
+            tcg_temp_free_i32(tcg_ctx, private_block);
+        }
 #if TCG_TARGET_REG_BITS == 64
         if ((uint64_t)pc > UINT32_MAX) {
             // Exact accounting packs a 32-bit address into each ring entry.
@@ -319,6 +332,7 @@ static void gen_embedder_block_guard(TCGContext *tcg_ctx,
 #else
         tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_NE, enabled, 2, disarmed);
 #endif
+        gen_set_label(tcg_ctx, check_budget);
     }
 
     guard->count_value = tcg_temp_new_i64(tcg_ctx);
@@ -552,6 +566,7 @@ void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
     db->num_insns = 0;
     db->max_insns = max_insns;
     db->singlestep_enabled = cpu->singlestep_enabled;
+    db->embedder_private_block = false;
 
     ops->init_disas_context(db, cpu);
     tcg_debug_assert(db->is_jmp == DISAS_NEXT);  /* no early exit */
@@ -759,6 +774,11 @@ _end_loop:
         if (uc->embedder_insn_filter && !uc->embedder_tb_thumb && !uc->embedder_tb_slow) {
             tcg_op->args[1] |= 0x40000000u;
         }
+        bool private_block = db->embedder_private_block &&
+            !uc->embedder_tb_slow && !(uc->count_hook && uc->count_hook_is_block);
+        if (private_block) {
+            tcg_op->args[1] |= 0x20000000u;
+        }
         if (embedder_guard.active) {
             uint64_t block_end = (uint64_t)db->pc_first + db->tb->size;
             bool thumb_page = db->tb->size != 0 &&
@@ -776,6 +796,10 @@ _end_loop:
                         (!uc->embedder_tb_thumb ||
                          (thumb_mode && thumb_page));
             tcg_set_insn_param(embedder_guard.fast, 1, fast ? 1 : 0);
+            if (embedder_guard.allow_private) {
+                tcg_set_insn_param(embedder_guard.allow_private, 1,
+                                   private_block ? 1 : 0);
+            }
             if (uc->embedder_guard_diagnostics && !fast) {
                 uint32_t reason = UC_EMBEDDER_TB_SLOW_OTHER;
                 if (uc->embedder_tb_slow_reason ==
