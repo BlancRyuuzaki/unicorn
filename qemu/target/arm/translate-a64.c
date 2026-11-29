@@ -1403,6 +1403,34 @@ static inline AArch64DecodeFn *lookup_disas_fn(const AArch64DecodeTable *table,
  * | op | 0 0 1 0 1 |                 imm26               |
  * +----+-----------+-------------------------------------+
  */
+static TCGLabel *local_loop_target(DisasContext *s, uint64_t target)
+{
+    uint64_t slot = (target - s->base.pc_first) / 4;
+    return slot < s->local_loop_length ? s->local_loop_labels[slot] : NULL;
+}
+
+/* The block guard pays for its full contiguous span on entry. Add back the
+ * instructions bypassed by a forward jump before continuing in the block.
+ */
+static void local_loop_jump(DisasContext *s, uint64_t address, TCGLabel *target)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    uint64_t skipped = (address - s->base.pc_next) / 4;
+    if (skipped) {
+        TCGv_ptr uc = tcg_const_ptr(tcg_ctx, s->uc);
+        TCGv_i64 budget = tcg_temp_new_i64(tcg_ctx);
+        TCGv_i64 refund = tcg_temp_new_i64(tcg_ctx);
+        tcg_gen_ld_i64(tcg_ctx, budget, uc, offsetof(uc_engine, embedder_acct.budget));
+        tcg_gen_muli_i64(tcg_ctx, refund, s->local_loop_repetitions, skipped);
+        tcg_gen_add_i64(tcg_ctx, budget, budget, refund);
+        tcg_gen_st_i64(tcg_ctx, budget, uc, offsetof(uc_engine, embedder_acct.budget));
+        tcg_temp_free_i64(tcg_ctx, refund);
+        tcg_temp_free_i64(tcg_ctx, budget);
+        tcg_temp_free_ptr(tcg_ctx, uc);
+    }
+    tcg_gen_br(tcg_ctx, target);
+}
+
 static void disas_uncond_b_imm(DisasContext *s, uint32_t insn)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
@@ -1415,6 +1443,11 @@ static void disas_uncond_b_imm(DisasContext *s, uint32_t insn)
 
     /* B Branch / BL Branch with link */
     reset_btype(s);
+    TCGLabel *local = local_loop_target(s, addr);
+    if (local) {
+        local_loop_jump(s, addr, local);
+        return;
+    }
     gen_goto_tb(s, 0, addr);
 }
 
@@ -1501,6 +1534,18 @@ static void disas_cond_b_imm(DisasContext *s, uint32_t insn)
     cond = extract32(insn, 0, 4);
 
     reset_btype(s);
+    TCGLabel *local = local_loop_target(s, addr);
+    if (local) {
+        if (cond < 0x0e) {
+            TCGLabel *fallthrough = gen_new_label(tcg_ctx);
+            arm_gen_test_cc(tcg_ctx, cond ^ 1, fallthrough);
+            local_loop_jump(s, addr, local);
+            gen_set_label(tcg_ctx, fallthrough);
+        } else {
+            local_loop_jump(s, addr, local);
+        }
+        return;
+    }
     if (cond < 0x0e) {
         /* genuinely conditional branches */
         TCGLabel *label_match = gen_new_label(tcg_ctx);
@@ -14731,12 +14776,16 @@ static void disas_a64_insn(CPUARMState *env, DisasContext *s)
     uint32_t insn;
 
     s->pc_curr = s->base.pc_next;
-    insn = arm_ldl_code(env, s->base.pc_next, s->sctlr_b);
+    if (s->local_loop_length) {
+        insn = s->local_loop_words[(s->base.pc_next - s->base.pc_first) / 4];
+    } else {
+        insn = arm_ldl_code(env, s->base.pc_next, s->sctlr_b);
+    }
 
     s->insn = insn;
     s->base.pc_next += 4;
     // Embedder decisions have the same meaning as in the A32 frontend.
-    s->uc->embedder_insn_decision = s->uc->embedder_insn_filter
+    s->uc->embedder_insn_decision = s->local_loop_length ? 0 : s->uc->embedder_insn_filter
         ? s->uc->embedder_insn_filter(s->uc->embedder_filter_user,
                                      s->pc_curr, insn) : 1;
     if (s->base.embedder_private_block &&
@@ -14861,6 +14910,8 @@ static void aarch64_tr_init_disas_context(DisasContextBase *dcbase,
     dc->uc = uc;
     dc->isar = &arm_cpu->isar;
     dc->condjmp = 0;
+    dc->local_loop_length = 0;
+    dc->local_loop_repetitions = NULL;
 
     dc->aarch64 = 1;
     /* If we are coming from secure EL0 in a system with a 32-bit EL3, then
@@ -14930,8 +14981,295 @@ static void aarch64_tr_init_disas_context(DisasContextBase *dcbase,
     init_tmp_a64_array(dc);
 }
 
+typedef struct LocalCountdown {
+    unsigned counter;
+    unsigned stride_register;
+    uint64_t stride_immediate;
+    bool wide;
+} LocalCountdown;
+
+typedef struct LocalEffects {
+    uint32_t reads;
+    uint32_t writes;
+    bool sets_flags;
+} LocalEffects;
+
+typedef struct LocalInputs {
+    uint32_t initialized;
+    uint32_t invariant;
+    bool stable_flags;
+    bool reached;
+} LocalInputs;
+
+static uint32_t local_register(unsigned r)
+{
+    return r < 31 ? 1u << r : 0;
+}
+
+static bool local_effects(DisasContext *s, uint32_t word, LocalEffects *effect)
+{
+    unsigned rd = extract32(word, 0, 5);
+    unsigned rn = extract32(word, 5, 5);
+    unsigned rm = extract32(word, 16, 5);
+    *effect = (LocalEffects){0};
+    if (word == 0xd503201fu || cache_setway_nop(s, word)) {
+        return true;
+    }
+    if ((word & 0x1f000000u) == 0x0a000000u) { /* Logical shifted register. */
+        effect->sets_flags = extract32(word, 29, 2) == 3;
+        effect->reads = local_register(rn) | local_register(rm);
+    } else if ((word & 0x1f800000u) == 0x11000000u) {
+        effect->sets_flags = extract32(word, 29, 1);
+        if (rn == 31 || (rd == 31 && !effect->sets_flags)) {
+            return false; /* SP operands depend on the selected stack bank. */
+        }
+        effect->reads = local_register(rn);
+    } else if ((word & 0x1f200000u) == 0x0b000000u) {
+        effect->sets_flags = extract32(word, 29, 1);
+        effect->reads = local_register(rn) | local_register(rm);
+    } else {
+        return false;
+    }
+    effect->writes = local_register(rd);
+    return true;
+}
+
+static void merge_local_inputs(LocalInputs *target, LocalInputs from)
+{
+    if (!target->reached) {
+        *target = from;
+        return;
+    }
+    target->initialized &= from.initialized;
+    target->invariant &= from.invariant;
+    target->stable_flags &= from.stable_flags;
+}
+
+/* Prove a signed countdown. Its forward branches may use any condition
+ * computed from invariant inputs. Each other written register must be
+ * overwritten before it is read on every path. One final real iteration
+ * can then reconstruct every output, including flags.
+ */
+static bool prove_local_countdown(DisasContext *s, unsigned length,
+                                  uint32_t targets, LocalCountdown *proof)
+{
+    unsigned update = length - 2;
+    uint32_t sub = s->local_loop_words[update];
+    if ((s->local_loop_words[length - 1] & 15) != 10 ||
+        (targets & (1u << (length - 1)))) {
+        return false; /* The latch must be B.GE, reached through the update. */
+    }
+    *proof = (LocalCountdown){
+        .counter = extract32(sub, 0, 5),
+        .stride_register = 31,
+        .wide = extract32(sub, 31, 1),
+    };
+    if (proof->counter == 31 || extract32(sub, 5, 5) != proof->counter) {
+        return false;
+    }
+    if ((sub & 0x7f800000u) == 0x71000000u) { /* SUBS immediate. */
+        proof->stride_immediate = (uint64_t)extract32(sub, 10, 12) <<
+                                  (extract32(sub, 22, 1) ? 12 : 0);
+        if (!proof->stride_immediate) {
+            return false;
+        }
+    } else if ((sub & 0x7fe0fc00u) == 0x6b000000u) {
+        proof->stride_register = extract32(sub, 16, 5);
+        if (proof->stride_register == 31 || proof->stride_register == proof->counter) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    uint32_t writes = 0;
+    LocalEffects effects[A64_LOCAL_LOOP_LIMIT] = {0};
+    for (unsigned slot = 0; slot < update; slot++) {
+        uint32_t word = s->local_loop_words[slot];
+        if ((word & 0xff000010u) == 0x54000000u ||
+            (word & 0xfc000000u) == 0x14000000u) {
+            continue;
+        }
+        if (!local_effects(s, word, &effects[slot])) {
+            return false;
+        }
+        writes |= effects[slot].writes;
+    }
+    uint32_t counter_mask = local_register(proof->counter);
+    if (writes & (counter_mask | local_register(proof->stride_register))) {
+        return false;
+    }
+    LocalInputs inputs[A64_LOCAL_LOOP_LIMIT] = {{
+        .initialized = ~writes,
+        .invariant = ~(writes | counter_mask),
+        .reached = true,
+    }};
+    for (unsigned slot = 0; slot < update; slot++) {
+        LocalInputs live = inputs[slot];
+        if (!live.reached) {
+            continue;
+        }
+        uint32_t word = s->local_loop_words[slot];
+        if ((word & 0xff000010u) == 0x54000000u) {
+            if ((word & 15) < 14) {
+                if (!live.stable_flags) {
+                    return false;
+                }
+                merge_local_inputs(&inputs[slot + 1], live);
+            }
+            merge_local_inputs(&inputs[slot + sextract32(word, 5, 19)], live);
+            continue;
+        }
+        if ((word & 0xfc000000u) == 0x14000000u) {
+            merge_local_inputs(&inputs[slot + sextract32(word, 0, 26)], live);
+            continue;
+        }
+        LocalEffects effect = effects[slot];
+        if (effect.reads & ~live.initialized) {
+            return false;
+        }
+        bool invariant_result = !(effect.reads & ~live.invariant);
+        live.initialized |= effect.writes;
+        live.invariant &= ~effect.writes;
+        if (invariant_result) {
+            live.invariant |= effect.writes;
+        }
+        if (effect.sets_flags) {
+            live.stable_flags = invariant_result;
+        }
+        merge_local_inputs(&inputs[slot + 1], live);
+    }
+    return inputs[update].reached;
+}
+
+static void emit_local_countdown(DisasContext *s, LocalCountdown proof)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGLabel *one_round = gen_new_label(tcg_ctx);
+    TCGv_ptr uc = tcg_const_local_ptr(tcg_ctx, s->uc);
+    TCGv_i64 budget = tcg_temp_local_new_i64(tcg_ctx);
+    TCGv_i64 count = tcg_temp_local_new_i64(tcg_ctx);
+    TCGv_i64 stride = tcg_temp_local_new_i64(tcg_ctx);
+    TCGv_i64 taken = tcg_temp_local_new_i64(tcg_ctx);
+    uint64_t signed_max = proof.wide ? INT64_MAX : INT32_MAX;
+
+    tcg_gen_mov_i64(tcg_ctx, count, read_cpu_reg(s, proof.counter, proof.wide));
+    if (proof.stride_register == 31) {
+        tcg_gen_movi_i64(tcg_ctx, stride, proof.stride_immediate);
+    } else {
+        tcg_gen_mov_i64(tcg_ctx, stride, read_cpu_reg(s, proof.stride_register, proof.wide));
+    }
+    s->local_loop_repetitions = tcg_temp_local_new_i64(tcg_ctx);
+    tcg_gen_movi_i64(tcg_ctx, s->local_loop_repetitions, 1);
+    tcg_gen_ld_i64(tcg_ctx, budget, uc, offsetof(uc_engine, embedder_acct.budget));
+    tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_LT, budget, s->local_loop_length, one_round);
+    tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_GTU, count, signed_max, one_round);
+    tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_GTU, stride, signed_max, one_round);
+    tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_EQ, stride, 0, one_round);
+
+    /* Only skip iterations that take the backedge. Charge the longest
+     * path up front. The real final iteration refunds all skipped entries.
+     */
+    TCGv_i64 width = tcg_const_i64(tcg_ctx, s->local_loop_length);
+    TCGv_i64 available = tcg_temp_new_i64(tcg_ctx);
+    tcg_gen_divu_i64(tcg_ctx, available, budget, width);
+    tcg_gen_divu_i64(tcg_ctx, taken, count, stride);
+    tcg_gen_movcond_i64(tcg_ctx, TCG_COND_LTU, taken, taken, available, taken, available);
+    tcg_temp_free_i64(tcg_ctx, available);
+    tcg_temp_free_i64(tcg_ctx, width);
+    tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_EQ, taken, 0, one_round);
+    TCGv_i64 spent = tcg_temp_new_i64(tcg_ctx);
+    tcg_gen_mul_i64(tcg_ctx, spent, taken, stride);
+    tcg_gen_sub_i64(tcg_ctx, cpu_reg(s, proof.counter), count, spent);
+    tcg_gen_muli_i64(tcg_ctx, spent, taken, s->local_loop_length);
+    tcg_gen_sub_i64(tcg_ctx, budget, budget, spent);
+    tcg_gen_st_i64(tcg_ctx, budget, uc, offsetof(uc_engine, embedder_acct.budget));
+    tcg_gen_addi_i64(tcg_ctx, s->local_loop_repetitions, taken, 1);
+
+    tcg_temp_free_i64(tcg_ctx, spent);
+    tcg_temp_free_i64(tcg_ctx, taken);
+    tcg_temp_free_i64(tcg_ctx, stride);
+    tcg_temp_free_i64(tcg_ctx, count);
+    tcg_temp_free_i64(tcg_ctx, budget);
+    tcg_temp_free_ptr(tcg_ctx, uc);
+    gen_set_label(tcg_ctx, one_round);
+}
+
+/* Keep one iteration of a short, page-local loop in one translated block.
+ * A backward conditional branch closes the region. Every other jump must
+ * go forward within it, and instruction observers and exit sites are
+ * excluded. The ordinary branch and entry guard still govern the backedge.
+ */
+static void prepare_local_loop(DisasContext *s, CPUState *cpu)
+{
+    uc_engine *uc = s->uc;
+    if (!s->base.embedder_private_block || !uc->embedder_entry_exits ||
+        !uc->embedder_acct.pause_requested || uc->embedder_acct.enabled == 1 ||
+        uc->embedder_instruction_counter || !QTAILQ_EMPTY(&cpu->breakpoints)) {
+        return;
+    }
+
+    CPUARMState *env = cpu->env_ptr;
+    uint64_t first = s->base.pc_first;
+    int mmu_index = arm_to_core_mmu_idx(s->mmu_idx);
+    CPUTLBEntry *page = tlb_entry(env, mmu_index, first);
+    if (!tlb_hit(uc, page->addr_code, first) || (page->addr_code & TLB_MMIO)) {
+        return;
+    }
+    unsigned limit = MIN(s->base.max_insns, A64_LOCAL_LOOP_LIMIT);
+    uint32_t targets = 0;
+    unsigned length = 0;
+    for (unsigned slot = 0; slot < limit; slot++) {
+        uint64_t pc = first + slot * 4;
+        uint32_t word = arm_ldl_code(env, pc, s->sctlr_b);
+        if (!private_a64_insn(s, word)) {
+            return;
+        }
+        s->local_loop_words[slot] = word;
+        bool cond = (word & 0xff000010u) == 0x54000000u;
+        bool jump = (word & 0xfc000000u) == 0x14000000u;
+        if (!cond && !jump) {
+            if ((word & 0x7c000000u) == 0x14000000u ||
+                (word & 0x7c000000u) == 0x34000000u) {
+                return; /* BL, CBZ, CBNZ, TBZ and TBNZ still end a block. */
+            }
+            continue;
+        }
+        uint64_t target = pc + (cond ? sextract32(word, 5, 19)
+                                     : sextract32(word, 0, 26)) * 4;
+        if (cond && target == first && (word & 15) < 14) {
+            length = slot + 1;
+            break;
+        }
+        if (target <= pc || target >= first + limit * 4) {
+            return;
+        }
+        targets |= 1u << ((target - first) / 4);
+    }
+    LocalCountdown proof;
+    if (length < 3 || !targets || (targets >> length) ||
+        !prove_local_countdown(s, length, targets, &proof)) {
+        return;
+    }
+    for (unsigned slot = 0; slot < length; slot++) {
+        uint64_t pc = first + slot * 4;
+        if (uc_addr_is_exit(uc, pc) ||
+            (uc->embedder_io_pcs &&
+             g_hash_table_lookup(uc->embedder_io_pcs, (gconstpointer)(uintptr_t)pc)) ||
+            uc->embedder_insn_filter(uc->embedder_filter_user, pc, s->local_loop_words[slot])) {
+            return;
+        }
+    }
+    s->local_loop_length = length;
+    for (unsigned slot = 0; slot < length; slot++) {
+        s->local_loop_labels[slot] = (targets & (1u << slot))
+            ? gen_new_label(uc->tcg_ctx) : NULL;
+    }
+    emit_local_countdown(s, proof);
+}
+
 static void aarch64_tr_tb_start(DisasContextBase *db, CPUState *cpu)
 {
+    prepare_local_loop(container_of(db, DisasContext, base), cpu);
 }
 
 static void aarch64_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu)
@@ -14939,6 +15277,10 @@ static void aarch64_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu)
     DisasContext *dc = container_of(dcbase, DisasContext, base);
     TCGContext *tcg_ctx = dc->uc->tcg_ctx;
 
+    TCGLabel *target = local_loop_target(dc, dcbase->pc_next);
+    if (target) {
+        gen_set_label(tcg_ctx, target);
+    }
     tcg_gen_insn_start(tcg_ctx, dc->base.pc_next, 0, 0);
     dc->insn_start = tcg_last_op(tcg_ctx);
 }
@@ -15006,6 +15348,9 @@ static void aarch64_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
 {
     DisasContext *dc = container_of(dcbase, DisasContext, base);
     TCGContext *tcg_ctx = dc->uc->tcg_ctx;
+    if (dc->local_loop_repetitions) {
+        tcg_temp_free_i64(tcg_ctx, dc->local_loop_repetitions);
+    }
 
     if (unlikely(dc->base.singlestep_enabled || dc->ss_active)) {
         /* Note that this means single stepping WFI doesn't halt the CPU.
