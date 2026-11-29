@@ -977,7 +977,8 @@ static bool embedder_flat_overlaps(struct uc_struct *uc, int which,
     for (i = 0; i < f->n; i++) {
         const struct embedder_flat_hook *h = &f->h[i];
         if ((h->begin > h->end || (h->begin <= last && h->end >= first)) &&
-            (!h->watched || embedder_watched(uc, first, last)))
+            (!h->watched || (which == 1 && uc->embedder_watch_all_stores) ||
+             embedder_watched(uc, first, last)))
             return true;
     }
     return false;
@@ -2562,7 +2563,7 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
                 continue;
             if (!HOOK_BOUND_CHECK(hook, paddr))
                 continue;
-            if (hook->embedder_watched &&
+            if (hook->embedder_watched && !uc->embedder_watch_all_stores &&
                 !embedder_watched(uc, paddr, paddr + (size ? size - 1 : 0)))
                 continue;
             // embedder: watched store hooks may skip the PC restore

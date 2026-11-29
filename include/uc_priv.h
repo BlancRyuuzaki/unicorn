@@ -569,6 +569,7 @@ struct uc_struct {
     bool embedder_preserve_tlb;
     // embedder: memory hooks take the slow path only on pages a hook range covers
     bool embedder_page_hooks;
+    bool embedder_watch_all_stores;
     /* Optional host-range observation, one bit per embedder-selected page.
        Set on TLB fill; never changes guest permissions or execution. */
     size_t embedder_observer_count;

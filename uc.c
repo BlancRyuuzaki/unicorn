@@ -3349,6 +3349,17 @@ uc_err uc_embedder_set_write_hook_pc_sync(uc_engine *uc, bool sync)
     return UC_ERR_OK;
 }
 
+// Observe ordinary RAM stores without treating them as device accesses.
+UNICORN_EXPORT
+uc_err uc_embedder_watch_all_stores(uc_engine *uc, bool enabled)
+{
+    UC_INIT(uc);
+    uc->embedder_watch_all_stores = enabled;
+    embedder_flush_tlb_flags(uc);
+    restore_jit_state(uc);
+    return UC_ERR_OK;
+}
+
 // embedder: route data accesses to the slow path only on pages a memory-hook range
 // covers (TLB_WATCHPOINT), instead of every access once any memory hook exists.
 UNICORN_EXPORT
