@@ -1777,14 +1777,25 @@ static void *atomic_mmu_lookup(CPUArchState *env, target_ulong addr,
         goto stop_the_world;
     }
 
-    /* Let the guest notice RMW on a write-only page.  */
-    if (unlikely(tlbe->addr_read != (tlb_addr & ~TLB_NOTDIRTY))) {
+    /*
+     * Let the guest notice RMW on a write-only page. The embedder can
+     * watch just one access direction. Those flags do not change the
+     * mapping's identity and must not force EXCP_ATOMIC on ordinary RAM.
+     */
+    if (unlikely((tlbe->addr_read & ~TLB_WATCHPOINT) !=
+                 (tlb_addr & ~(TLB_NOTDIRTY | TLB_WATCHPOINT)))) {
         tlb_fill(env_cpu(env), addr, 1 << s_bits, MMU_DATA_LOAD,
                  mmu_idx, retaddr);
         /* Since we don't support reads and writes to different addresses,
            and we do have the proper page loaded for write, this shouldn't
            ever return.  But just in case, handle via stop-the-world.  */
         goto stop_the_world;
+    }
+
+    if (unlikely((tlbe->addr_read | tlb_addr) & TLB_WATCHPOINT)) {
+        CPUIOTLBEntry *iotlbentry = &env_tlb(env)->d[mmu_idx].iotlb[index];
+        cpu_check_watchpoint(env_cpu(env), addr, 1 << s_bits,
+                             iotlbentry->attrs, BP_MEM_ACCESS, retaddr);
     }
 
     hostaddr = (void *)((uintptr_t)addr + tlbe->addend);
