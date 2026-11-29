@@ -1359,12 +1359,15 @@ uc_err uc_emu_stop(uc_engine *uc)
 UNICORN_EXPORT
 uc_err uc_emu_request_pause(uc_engine *uc)
 {
-    UC_INIT(uc);
+    // No UC_INIT: its JIT write-protection bookkeeping (nested and the
+    // thread's executable state) is per engine and unsynchronized, so
+    // entering it from this thread while the owner enters or leaves a run
+    // corrupts the owner's state. Only an initialized engine can be running,
+    // and cpu_exit writes CPU state, not translated code.
     __atomic_store_n(&uc->pending_stop, 1, __ATOMIC_SEQ_CST);
-    if (uc->cpu) {
+    if (uc->init_done && uc->cpu) {
         cpu_exit(uc->cpu);
     }
-    restore_jit_state(uc);
     return UC_ERR_OK;
 }
 
