@@ -635,9 +635,9 @@ static void tcg_out_insn_3201(TCGContext *s, AArch64Insn insn, TCGType ext,
 }
 
 static void tcg_out_insn_3202(TCGContext *s, AArch64Insn insn,
-                              TCGCond c, int imm19)
+                              enum aarch64_cond_code cond, int imm19)
 {
-    tcg_out32(s, insn | tcg_cond_to_aarch64[c] | (imm19 & 0x7ffff) << 5);
+    tcg_out32(s, insn | cond | (imm19 & 0x7ffff) << 5);
 }
 
 static void tcg_out_insn_3206(TCGContext *s, AArch64Insn insn, int imm26)
@@ -1408,7 +1408,7 @@ static void tcg_out_brcond(TCGContext *s, TCGType ext, TCGCond c, TCGArg a,
     } else {
         tcg_out_cmp(s, ext, a, b, b_const);
         intptr_t offset = tcg_cond_branch_offset(s, l);
-        tcg_out_insn(s, 3202, B_C, c, offset);
+        tcg_out_insn(s, 3202, B_C, tcg_cond_to_aarch64[c], offset);
     }
 }
 
@@ -1428,15 +1428,17 @@ static void tcg_out_embedder_debit(TCGContext *s, TCGReg base, TCGLabel *miss,
                          (scratch << 5) | 4u);
     }
     intptr_t offset = tcg_cond_branch_offset(s, miss);
-    tcg_out_insn(s, 3202, B_C, TCG_COND_NE, offset);
+    tcg_out_insn(s, 3202, B_C, COND_NE, offset);
 
     tcg_out_ld(s, TCG_TYPE_I64, scratch, base, budget);
     if (count >> 12) {
         tcg_out_insn(s, 3401, SUBI, TCG_TYPE_I64, scratch, scratch,
                      count & ~0xfffu);
     }
-    tcg_out_insn(s, 3401, SUBI, TCG_TYPE_I64, scratch, scratch, count & 0xfffu);
-    tcg_out_brcond(s, TCG_TYPE_I64, TCG_COND_LT, scratch, 0, true, miss);
+    tcg_out_insn(s, 3401, SUBSI, TCG_TYPE_I64, scratch, scratch, count & 0xfffu);
+    // Match a signed comparison of the resulting budget against zero.
+    offset = tcg_cond_branch_offset(s, miss);
+    tcg_out_insn(s, 3202, B_C, COND_MI, offset);
     tcg_out_st(s, TCG_TYPE_I64, scratch, base, budget);
 }
 
@@ -1743,7 +1745,7 @@ static void tcg_out_tlb_read(TCGContext *s, TCGReg addr_reg, MemOp opc,
     *label_ptr = s->code_ptr;
     // Unicorn: fast path if hookmem is not enabled
     if (!tcg_uc_has_hookmem(s))
-        tcg_out_insn(s, 3202, B_C, TCG_COND_NE, 0);
+        tcg_out_insn(s, 3202, B_C, COND_NE, 0);
     else
         tcg_out_insn(s, 3206, B, 0);
 }
