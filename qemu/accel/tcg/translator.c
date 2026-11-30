@@ -237,16 +237,15 @@ static void gen_embedder_block_guard(TCGContext *tcg_ctx,
 {
     TCGLabel *helper = gen_new_label(tcg_ctx);
     TCGLabel *body = gen_new_label(tcg_ctx);
-    TCGLabel *pause_checked = gen_new_label(tcg_ctx);
+    bool coarse_a64 = uc->embedder_a64_coarse_guard;
+    bool fixed_pause = coarse_a64 && uc->embedder_acct.pause_requested;
+    TCGLabel *pause_checked = fixed_pause ? NULL : gen_new_label(tcg_ctx);
     TCGLabel *slow = uc->embedder_guard_diagnostics ? gen_new_label(tcg_ctx) : helper;
     TCGLabel *pause = uc->embedder_guard_diagnostics ? gen_new_label(tcg_ctx) : helper;
     TCGLabel *disarmed = uc->embedder_guard_diagnostics ? gen_new_label(tcg_ctx) : helper;
     TCGLabel *page_mismatch = uc->embedder_guard_diagnostics ? gen_new_label(tcg_ctx) : helper;
     TCGLabel *budget_miss = uc->embedder_guard_diagnostics ? gen_new_label(tcg_ctx) : helper;
     TCGOp *before_helper;
-#if TCG_TARGET_REG_BITS == 64
-    bool coarse_a64 = uc->embedder_a64_coarse_guard;
-#endif
 
     guard->active = true;
     guard->fast_value = tcg_const_i32(tcg_ctx, 1);
@@ -261,16 +260,27 @@ static void gen_embedder_block_guard(TCGContext *tcg_ctx,
     tcg_temp_free_ptr(tcg_ctx, ucp);
     tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_NE, stop, 0, body);
 
-    TCGv_ptr pause_requested = tcg_temp_local_new_ptr(tcg_ctx);
-    ucp = tcg_const_ptr(tcg_ctx, uc);
-    tcg_gen_ld_ptr(tcg_ctx, pause_requested, ucp,
-                   offsetof(struct uc_struct, embedder_acct.pause_requested));
-    tcg_temp_free_ptr(tcg_ctx, ucp);
-    tcg_gen_brcondi_ptr(tcg_ctx, TCG_COND_EQ, pause_requested, 0, pause_checked);
+    TCGv_ptr pause_requested;
+    if (fixed_pause) {
+        // The window worker keeps this handle for the lifetime of the engine.
+        pause_requested = tcg_const_ptr(tcg_ctx, uc->embedder_acct.pause_requested);
+    } else {
+        pause_requested = tcg_temp_local_new_ptr(tcg_ctx);
+        ucp = tcg_const_ptr(tcg_ctx, uc);
+        tcg_gen_ld_ptr(tcg_ctx, pause_requested, ucp,
+                       offsetof(struct uc_struct, embedder_acct.pause_requested));
+        tcg_temp_free_ptr(tcg_ctx, ucp);
+        tcg_gen_brcondi_ptr(tcg_ctx, TCG_COND_EQ, pause_requested, 0, pause_checked);
+    }
     TCGv_i32 paused = tcg_temp_new_i32(tcg_ctx);
     tcg_gen_ld_i32(tcg_ctx, paused, pause_requested, 0);
+    if (fixed_pause) {
+        tcg_temp_free_ptr(tcg_ctx, pause_requested);
+    }
     tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_NE, paused, 0, pause);
-    gen_set_label(tcg_ctx, pause_checked);
+    if (pause_checked) {
+        gen_set_label(tcg_ctx, pause_checked);
+    }
 
     // Coarse (2) and exact (1) accounting are translated inline; exact
     // accounting also writes its ring entry. Anything else enters the helper.
