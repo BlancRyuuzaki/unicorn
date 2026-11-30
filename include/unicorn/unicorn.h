@@ -1506,6 +1506,9 @@ uc_err uc_embedder_invalidate_backing(uc_engine *uc, const void *host,
  * hook must resume at the following instruction, even if the block exits. */
 UNICORN_EXPORT
 uc_err uc_embedder_retire_a64_replacement(uc_engine *uc, uint64_t address);
+/* Omit exact accounting from AArch64 block guards until disabled again. */
+UNICORN_EXPORT
+uc_err uc_embedder_set_a64_coarse_guard(uc_engine *uc, bool enabled);
 /* Join an AArch64 exclusive domain. The callback returns whether a
  * store-exclusive may try its native compare-and-swap. */
 enum uc_embedder_exclusive_op {

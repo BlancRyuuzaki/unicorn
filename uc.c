@@ -3803,6 +3803,23 @@ uc_err uc_embedder_set_entry_exits(uc_engine *uc, bool enabled)
     return UC_ERR_OK;
 }
 
+// Compile AArch64 block guards for coarse accounting modes only.
+UNICORN_EXPORT
+uc_err uc_embedder_set_a64_coarse_guard(uc_engine *uc, bool enabled)
+{
+    if (uc->arch != UC_ARCH_ARM64 || uc->nested_level != 0) {
+        return UC_ERR_ARG;
+    }
+    UC_INIT(uc);
+    if (uc->embedder_a64_coarse_guard != enabled) {
+        uc->embedder_a64_coarse_guard = enabled;
+        uc->cpu->cflags_next_tb = -1;
+        uc->tb_flush(uc);
+    }
+    restore_jit_state(uc);
+    return UC_ERR_OK;
+}
+
 // Enable exact translated-block instruction counts. Recompile cached blocks
 // because the counter update is emitted into their TCG prologues.
 UNICORN_EXPORT
