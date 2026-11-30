@@ -1908,13 +1908,18 @@ void tcg_dump_op(TCGContext *s, bool have_prefs, TCGOp* op)
             case INDEX_op_brcond_i32:
             case INDEX_op_brcond_i64:
             case INDEX_op_brcond2_i32:
-#ifdef TCG_TARGET_HAS_embedder_debit
-            case INDEX_op_embedder_debit:
-#endif
                 fprintf(stderr, "%s$L%d", k ? "," : "",
                               arg_label(op->args[k])->id);
                 i++, k++;
                 break;
+#ifdef TCG_TARGET_HAS_embedder_debit
+            case INDEX_op_embedder_debit:
+                fprintf(stderr, ",$L%d,$L%d", arg_label(op->args[k])->id,
+                         arg_label(op->args[k + 1])->id);
+                i += 2;
+                k += 2;
+                break;
+#endif
             default:
                 break;
         }
@@ -2180,6 +2185,8 @@ void tcg_op_remove(TCGContext *s, TCGOp *op)
 #ifdef TCG_TARGET_HAS_embedder_debit
     case INDEX_op_embedder_debit:
         label = arg_label(op->args[1]);
+        label->refs--;
+        label = arg_label(op->args[2]);
         label->refs--;
         break;
 #endif

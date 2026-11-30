@@ -175,7 +175,7 @@ DEF(extrh_i64_i32, 1, 1, 0,
 
 DEF(brcond_i64, 0, 2, 2, TCG_OPF_BB_END | IMPL64)
 #ifdef TCG_TARGET_HAS_embedder_debit
-DEF(embedder_debit, 0, 1, 3, TCG_OPF_BB_END | TCG_OPF_SIDE_EFFECTS | IMPL64)
+DEF(embedder_debit, 0, 1, 5, TCG_OPF_BB_END | TCG_OPF_SIDE_EFFECTS | IMPL64)
 #endif
 DEF(ext8s_i64, 1, 1, 0, IMPL64 | IMPL(TCG_TARGET_HAS_ext8s_i64))
 DEF(ext16s_i64, 1, 1, 0, IMPL64 | IMPL(TCG_TARGET_HAS_ext16s_i64))

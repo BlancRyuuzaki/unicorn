@@ -1413,12 +1413,21 @@ static void tcg_out_brcond(TCGContext *s, TCGType ext, TCGCond c, TCGArg a,
 }
 
 static void tcg_out_embedder_debit(TCGContext *s, TCGReg base, TCGLabel *miss,
+                                  TCGLabel *body, uintptr_t pause,
                                   unsigned count, bool local)
 {
     const size_t enabled = offsetof(struct uc_struct, embedder_acct.enabled);
     const size_t budget = offsetof(struct uc_struct, embedder_acct.budget);
     const TCGReg scratch = TCG_REG_TMP;
     QEMU_BUILD_BUG_ON(offsetof(struct uc_struct, embedder_acct.budget) >= 32768);
+
+    // A stopped block proceeds to the normal entry-exit test without debit.
+    tcg_out_ldst(s, I3312_LDRB, scratch, base,
+                 offsetof(struct uc_struct, stop_request), 0);
+    tcg_out_brcond(s, TCG_TYPE_I32, TCG_COND_NE, scratch, 0, true, body);
+    tcg_out_movi(s, TCG_TYPE_I64, scratch, pause);
+    tcg_out_ld(s, TCG_TYPE_I32, scratch, scratch, 0);
+    tcg_out_brcond(s, TCG_TYPE_I32, TCG_COND_NE, scratch, 0, true, miss);
 
     tcg_out_ld(s, TCG_TYPE_I64, scratch, base, enabled);
     tcg_out_cmp(s, TCG_TYPE_I64, scratch, 2, true);
@@ -2184,7 +2193,8 @@ static void tcg_out_op(TCGContext *s, TCGOpcode opc,
         tcg_out_brcond(s, ext, a2, a0, a1, const_args[1], arg_label(args[3]));
         break;
     case INDEX_op_embedder_debit:
-        tcg_out_embedder_debit(s, a0, arg_label(a1), a2, args[3]);
+        tcg_out_embedder_debit(s, a0, arg_label(a1), arg_label(a2),
+                              args[3], args[4], args[5]);
         break;
 
     case INDEX_op_setcond_i32:
