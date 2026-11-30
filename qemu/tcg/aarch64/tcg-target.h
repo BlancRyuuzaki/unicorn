@@ -93,6 +93,9 @@ typedef enum {
 #define TCG_TARGET_HAS_extrh_i64_i32    0
 #define TCG_TARGET_HAS_goto_ptr         1
 #define TCG_TARGET_HAS_embedder_debit   1
+#if defined(TARGET_AARCH64) && defined(CONFIG_SOFTMMU) && !defined(HOST_WORDS_BIGENDIAN)
+#define TCG_TARGET_HAS_embedder_ld_pair 1
+#endif
 
 #define TCG_TARGET_HAS_div_i64          1
 #define TCG_TARGET_HAS_rem_i64          1

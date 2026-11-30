@@ -3021,6 +3021,16 @@ void tcg_gen_qemu_ld_i64(TCGContext *tcg_ctx, TCGv_i64 val, TCGv addr, TCGArg id
     check_exit_request_after_access(tcg_ctx);
 }
 
+#ifdef TCG_TARGET_HAS_embedder_ld_pair
+void tcg_gen_qemu_ld_pair_i64(TCGContext *tcg_ctx, TCGv_i64 first,
+                             TCGv_i64 second, TCGv_i64 addr, TCGArg idx)
+{
+    tcg_gen_op4(tcg_ctx, INDEX_op_qemu_ld_pair_i64,
+                tcgv_i64_arg(tcg_ctx, first), tcgv_i64_arg(tcg_ctx, second),
+                tcgv_i64_arg(tcg_ctx, addr), make_memop_idx(MO_LEQ, idx));
+}
+#endif
+
 void tcg_gen_qemu_st_i64(TCGContext *tcg_ctx, TCGv_i64 val, TCGv addr, TCGArg idx, MemOp memop)
 {
     TCGv_i64 swap = NULL;

@@ -1532,6 +1532,9 @@ void tcg_optimize(TCGContext *s)
             case INDEX_op_qemu_ld_i64:
             case INDEX_op_qemu_st_i32:
             case INDEX_op_qemu_st_i64:
+#ifdef TCG_TARGET_HAS_embedder_ld_pair
+            case INDEX_op_qemu_ld_pair_i64:
+#endif
             case INDEX_op_call:
                 /* Opcodes that touch guest memory stop the optimization.  */
                 prev_mb = NULL;

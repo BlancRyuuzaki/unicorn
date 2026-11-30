@@ -1611,6 +1611,25 @@ static inline void tcg_out_adr(TCGContext *s, TCGReg rd, void *target)
     tcg_out_insn(s, 3406, ADR, rd, offset);
 }
 
+#ifdef TCG_TARGET_HAS_embedder_ld_pair
+typedef struct TCGLoadPair {
+    uint64_t first;
+    uint64_t second;
+} TCGLoadPair;
+
+static TCGLoadPair helper_ldq_pair(CPUArchState *env, target_ulong addr,
+                                   TCGMemOpIdx oi, uintptr_t ra)
+{
+    TCGLoadPair pair;
+
+    /* The destinations are committed only after both original loads finish.
+     * Both helpers report faults at the one guest instruction. */
+    pair.first = helper_le_ldq_mmu(env, addr, oi, ra);
+    pair.second = helper_le_ldq_mmu(env, addr + 8, oi, ra);
+    return pair;
+}
+#endif
+
 static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *lb)
 {
     TCGMemOpIdx oi = lb->oi;
@@ -1626,6 +1645,15 @@ static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *lb)
     tcg_out_mov(s, TARGET_LONG_BITS == 64, TCG_REG_X1, lb->addrlo_reg);
     tcg_out_movi(s, TCG_TYPE_I32, TCG_REG_X2, oi);
     tcg_out_adr(s, TCG_REG_X3, lb->raddr);
+#ifdef TCG_TARGET_HAS_embedder_ld_pair
+    if (lb->is_ld_pair) {
+        tcg_out_call(s, (const void *)helper_ldq_pair);
+        tcg_out_mov(s, TCG_TYPE_I64, lb->datalo_reg, TCG_REG_X0);
+        tcg_out_mov(s, TCG_TYPE_I64, lb->datahi_reg, TCG_REG_X1);
+        tcg_out_goto(s, lb->raddr);
+        return true;
+    }
+#endif
     tcg_out_call(s, qemu_ld_helpers[opc & (MO_BSWAP | MO_SIZE)]);
     if (opc & MO_SIGN) {
         tcg_out_sxt(s, lb->type, size, lb->datalo_reg, TCG_REG_X0);
@@ -1658,19 +1686,24 @@ static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *lb)
     return true;
 }
 
-static void add_qemu_ldst_label(TCGContext *s, bool is_ld, TCGMemOpIdx oi,
+static TCGLabelQemuLdst *add_qemu_ldst_label(TCGContext *s, bool is_ld,
+                                            TCGMemOpIdx oi,
                                 TCGType ext, TCGReg data_reg, TCGReg addr_reg,
                                 tcg_insn_unit *raddr, tcg_insn_unit *label_ptr)
 {
     TCGLabelQemuLdst *label = new_ldst_label(s);
 
     label->is_ld = is_ld;
+#ifdef TCG_TARGET_HAS_embedder_ld_pair
+    label->is_ld_pair = false;
+#endif
     label->oi = oi;
     label->type = ext;
     label->datalo_reg = data_reg;
     label->addrlo_reg = addr_reg;
     label->raddr = raddr;
     label->label_ptr[0] = label_ptr;
+    return label;
 }
 
 /* We expect to use a 7-bit scaled negative offset from ENV.  */
@@ -1868,6 +1901,26 @@ static void tcg_out_qemu_ld(TCGContext *s, TCGReg data_reg, TCGReg addr_reg,
     }
 #endif /* CONFIG_SOFTMMU */
 }
+
+#ifdef TCG_TARGET_HAS_embedder_ld_pair
+static void tcg_out_qemu_ld_pair(TCGContext *s, TCGReg first, TCGReg second,
+                                 TCGReg addr, TCGMemOpIdx oi)
+{
+    tcg_insn_unit *miss;
+    TCGLabelQemuLdst *label;
+
+    /* A 16-byte-aligned pair fits in one page. The ordinary read tag
+     * still rejects watched pages, MMIO and all other special mappings.
+     * On a miss the original unaligned-capable helpers run both loads. */
+    tcg_out_tlb_read(s, addr, MO_LEQ | MO_ALIGN_16, &miss, get_mmuidx(oi), 1);
+    tcg_out_insn(s, 3502, ADD, 1, TCG_REG_X1, TCG_REG_X1, addr);
+    tcg_out_insn(s, 3314, LDP, first, second, TCG_REG_X1, 0, 1, 0);
+    label = add_qemu_ldst_label(s, true, oi, TCG_TYPE_I64, first, addr,
+                                 s->code_ptr, miss);
+    label->is_ld_pair = true;
+    label->datahi_reg = second;
+}
+#endif
 
 static void tcg_out_qemu_st(TCGContext *s, TCGReg data_reg, TCGReg addr_reg,
                             TCGMemOpIdx oi)
@@ -2211,6 +2264,11 @@ static void tcg_out_op(TCGContext *s, TCGOpcode opc,
     case INDEX_op_qemu_ld_i64:
         tcg_out_qemu_ld(s, a0, a1, a2, ext);
         break;
+#ifdef TCG_TARGET_HAS_embedder_ld_pair
+    case INDEX_op_qemu_ld_pair_i64:
+        tcg_out_qemu_ld_pair(s, a0, a1, a2, args[3]);
+        break;
+#endif
     case INDEX_op_qemu_st_i32:
     case INDEX_op_qemu_st_i64:
         tcg_out_qemu_st(s, REG0(0), a1, a2);
@@ -2604,6 +2662,9 @@ static const TCGTargetOpDef *tcg_target_op_def(TCGOpcode op)
     static const TCGTargetOpDef w_r = { .args_ct_str = { "w", "r" } };
     static const TCGTargetOpDef w_wr = { .args_ct_str = { "w", "wr" } };
     static const TCGTargetOpDef r_l = { .args_ct_str = { "r", "l" } };
+#ifdef TCG_TARGET_HAS_embedder_ld_pair
+    static const TCGTargetOpDef l_l_l = { .args_ct_str = { "l", "l", "l" } };
+#endif
     static const TCGTargetOpDef r_rA = { .args_ct_str = { "r", "rA" } };
     static const TCGTargetOpDef rZ_r = { .args_ct_str = { "rZ", "r" } };
     static const TCGTargetOpDef lZ_l = { .args_ct_str = { "lZ", "l" } };
@@ -2746,6 +2807,10 @@ static const TCGTargetOpDef *tcg_target_op_def(TCGOpcode op)
     case INDEX_op_qemu_ld_i32:
     case INDEX_op_qemu_ld_i64:
         return &r_l;
+#ifdef TCG_TARGET_HAS_embedder_ld_pair
+    case INDEX_op_qemu_ld_pair_i64:
+        return &l_l_l;
+#endif
     case INDEX_op_qemu_st_i32:
     case INDEX_op_qemu_st_i64:
         return &lZ_l;

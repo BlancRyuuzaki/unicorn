@@ -22,6 +22,9 @@
 
 typedef struct TCGLabelQemuLdst {
     bool is_ld;             /* qemu_ld: true, qemu_st: false */
+#ifdef TCG_TARGET_HAS_embedder_ld_pair
+    bool is_ld_pair;
+#endif
     TCGMemOpIdx oi;
     TCGType type;           /* result type of a load */
     TCGReg addrlo_reg;      /* reg index for low word of guest virtual addr */

@@ -1247,6 +1247,9 @@ bool tcg_op_supported(TCGOpcode op)
     case INDEX_op_qemu_st_i32:
     case INDEX_op_qemu_ld_i64:
     case INDEX_op_qemu_st_i64:
+#ifdef TCG_TARGET_HAS_embedder_ld_pair
+    case INDEX_op_qemu_ld_pair_i64:
+#endif
         return true;
 
     case INDEX_op_goto_ptr:
@@ -1882,6 +1885,9 @@ void tcg_dump_op(TCGContext *s, bool have_prefs, TCGOp* op)
             case INDEX_op_qemu_st_i32:
             case INDEX_op_qemu_ld_i64:
             case INDEX_op_qemu_st_i64:
+#ifdef TCG_TARGET_HAS_embedder_ld_pair
+            case INDEX_op_qemu_ld_pair_i64:
+#endif
             {
                 TCGMemOpIdx oi = op->args[k++];
                 MemOp op = get_memop(oi);

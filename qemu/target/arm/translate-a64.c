@@ -3178,11 +3178,20 @@ static void disas_ldst_pair(DisasContext *s, uint32_t insn)
             /* Do not modify tcg_rt before recognizing any exception
              * from the second load.
              */
-            do_gpr_ld(s, tmp, clean_addr, size, is_signed, false,
-                      false, 0, false, false);
-            tcg_gen_addi_i64(tcg_ctx, clean_addr, clean_addr, 1ULL << size);
-            do_gpr_ld(s, tcg_rt2, clean_addr, size, is_signed, false,
-                      false, 0, false, false);
+#ifdef TCG_TARGET_HAS_embedder_ld_pair
+            if (size == 3 && !is_signed && s->be_data == MO_LE &&
+                s->uc->embedder_a64_coarse_guard && s->uc->embedder_entry_exits) {
+                tcg_gen_qemu_ld_pair_i64(tcg_ctx, tmp, tcg_rt2, clean_addr,
+                                         get_mem_index(s));
+            } else
+#endif
+            {
+                do_gpr_ld(s, tmp, clean_addr, size, is_signed, false,
+                          false, 0, false, false);
+                tcg_gen_addi_i64(tcg_ctx, clean_addr, clean_addr, 1ULL << size);
+                do_gpr_ld(s, tcg_rt2, clean_addr, size, is_signed, false,
+                          false, 0, false, false);
+            }
 
             tcg_gen_mov_i64(tcg_ctx, tcg_rt, tmp);
             tcg_temp_free_i64(tcg_ctx, tmp);

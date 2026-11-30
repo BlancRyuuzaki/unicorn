@@ -951,6 +951,10 @@ void tcg_gen_lookup_and_goto_ptr(TCGContext *tcg_ctx);
 void tcg_gen_qemu_ld_i32(TCGContext *tcg_ctx, TCGv_i32, TCGv, TCGArg, MemOp);
 void tcg_gen_qemu_st_i32(TCGContext *tcg_ctx, TCGv_i32, TCGv, TCGArg, MemOp);
 void tcg_gen_qemu_ld_i64(TCGContext *tcg_ctx, TCGv_i64, TCGv, TCGArg, MemOp);
+#ifdef TCG_TARGET_HAS_embedder_ld_pair
+void tcg_gen_qemu_ld_pair_i64(TCGContext *tcg_ctx, TCGv_i64 first,
+                             TCGv_i64 second, TCGv_i64 addr, TCGArg idx);
+#endif
 void tcg_gen_qemu_st_i64(TCGContext *tcg_ctx, TCGv_i64, TCGv, TCGArg, MemOp);
 
 static inline void tcg_gen_qemu_ld8u(TCGContext *tcg_ctx, TCGv ret, TCGv addr, int mem_index)
