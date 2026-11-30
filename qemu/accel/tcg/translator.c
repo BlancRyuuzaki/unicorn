@@ -50,6 +50,7 @@ struct EmbedderBlockGuard {
     TCGOp *classifier_histogram_icount;
     TCGOp *count_low;
     TCGOp *count_high;
+    TCGOp *native_debit;
     TCGOp *size;
     TCGOp *packed;
     TCGOp *record_bytes;
@@ -282,6 +283,19 @@ static void gen_embedder_block_guard(TCGContext *tcg_ctx,
         gen_set_label(tcg_ctx, pause_checked);
     }
 
+#ifdef TCG_TARGET_HAS_embedder_debit
+    if (coarse_a64 && !uc->embedder_tb_thumb && !uc->embedder_guard_diagnostics) {
+        ucp = tcg_const_ptr(tcg_ctx, uc);
+        guard->native_debit = tcg_emit_op(tcg_ctx, INDEX_op_embedder_debit);
+        guard->native_debit->args[0] = tcgv_ptr_arg(tcg_ctx, ucp);
+        guard->native_debit->args[1] = label_arg(helper);
+        helper->refs++;
+        tcg_temp_free_ptr(tcg_ctx, ucp);
+        tcg_gen_br(tcg_ctx, body);
+        goto emit_helper;
+    }
+#endif
+
     // Coarse (2) and exact (1) accounting are translated inline; exact
     // accounting also writes its ring entry. Anything else enters the helper.
     TCGv_i64 enabled = tcg_temp_local_new_i64(tcg_ctx);
@@ -465,6 +479,9 @@ static void gen_embedder_block_guard(TCGContext *tcg_ctx,
         tcg_temp_free_i32(tcg_ctx, reason);
     }
 
+#ifdef TCG_TARGET_HAS_embedder_debit
+emit_helper:
+#endif
     gen_set_label(tcg_ctx, helper);
     before_helper = tcg_last_op(tcg_ctx);
     gen_uc_tracecode(tcg_ctx, 0xf8f8f8f8, UC_HOOK_BLOCK_IDX, (void *)uc, pc);
@@ -811,6 +828,11 @@ _end_loop:
                         (!uc->embedder_tb_thumb ||
                          (thumb_mode && thumb_page));
             tcg_set_insn_param(embedder_guard.fast, 1, fast ? 1 : 0);
+            if (embedder_guard.native_debit) {
+                embedder_guard.native_debit->args[2] = db->tb->icount;
+                embedder_guard.native_debit->args[3] = private_block;
+                return;
+            }
             if (embedder_guard.allow_private) {
                 tcg_set_insn_param(embedder_guard.allow_private, 1,
                                    private_block ? 1 : 0);
