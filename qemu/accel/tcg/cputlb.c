@@ -36,9 +36,6 @@
 #include <uc_priv.h>
 
 #include <glib_compat.h>
-#ifdef __linux__
-#include <execinfo.h>
-#endif
 
 /* DEBUG defines, enable DEBUG_TLB_LOG to log to the CPU_LOG_MMU target */
 /* #define DEBUG_TLB */
@@ -322,14 +319,6 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
 
 void tlb_flush_by_mmuidx(CPUState *cpu, uint16_t idxmap)
 {
-    if (cpu->uc->embedder_ever_executed) {
-        fprintf(stderr, "global tlb flush mask=%x preserve=%d\n",
-                idxmap, cpu->uc->embedder_preserve_tlb);
-#ifdef __linux__
-        void *frames[8];
-        backtrace_symbols_fd(frames, backtrace(frames, 8), 2);
-#endif
-    }
     //if (cpu->created && !qemu_cpu_is_self(cpu)) {
     //    tlb_flush_by_mmuidx_async_work(cpu, RUN_ON_CPU_HOST_INT(idxmap));
     //} else {
@@ -752,8 +741,6 @@ void tlb_reset_dirty(CPUState *cpu, ram_addr_t start1, ram_addr_t length)
 void tcg_flush_physical_tlb(struct uc_struct *uc, uint64_t address, uint64_t size)
 {
     CPUArchState *env = uc->cpu->env_ptr;
-    fprintf(stderr, "remap flush range %llx+%llx\n",
-            (unsigned long long)address, (unsigned long long)size);
     for (int m = 0; m < NB_MMU_MODES; m++) {
         CPUTLBDescFast *fast = &env_tlb(env)->f[m];
         CPUTLBDesc *slow = &env_tlb(env)->d[m];
@@ -765,28 +752,34 @@ void tcg_flush_physical_tlb(struct uc_struct *uc, uint64_t address, uint64_t siz
             }
             bool mmio = (entry->addr_read != (target_ulong)-1 && (entry->addr_read & TLB_MMIO)) ||
                         (entry->addr_write != (target_ulong)-1 && (entry->addr_write & TLB_MMIO));
-            bool replaced = entry->paddr >= address && entry->paddr - address < size;
-            if (entry->addr_code != (target_ulong)-1) {
-                fprintf(stderr, "remap entry m=%d code=%llx read=%llx write=%llx paddr=%llx mmio=%d replaced=%d\n",
-                        m, (unsigned long long)entry->addr_code,
-                        (unsigned long long)entry->addr_read,
-                        (unsigned long long)entry->addr_write,
-                        (unsigned long long)entry->paddr, mmio, replaced);
-            }
-            if (replaced ||
-                (mmio && (entry->addr_code == (target_ulong)-1 ||
-                          (entry->addr_code & TLB_MMIO)))) {
+            if (mmio || (entry->paddr >= address && entry->paddr - address < size)) {
                 memset(entry, -1, sizeof(*entry));
                 if (i < count) {
                     tlb_n_used_entries_dec(env, m);
                 }
-            } else if (mmio) {
-                /* A direct instruction view can remain live while its data
-                 * paths use MMIO sections that the dispatch rebuild renumbers.
-                 * Refill those paths on demand without losing the executable
-                 * translation through the disappearing page-table alias. */
-                entry->addr_read = (target_ulong)-1;
-                entry->addr_write = (target_ulong)-1;
+            }
+        }
+    }
+}
+
+/* A new code watch changes the fast write path, not the guest's virtual to
+ * physical translations. Refill writes on demand while keeping an active
+ * instruction translation whose page table was behind a remapped bus window. */
+void tcg_rearm_write_tlb(struct uc_struct *uc)
+{
+    CPUArchState *env = uc->cpu->env_ptr;
+    for (int m = 0; m < NB_MMU_MODES; m++) {
+        CPUTLBDescFast *fast = &env_tlb(env)->f[m];
+        CPUTLBDesc *slow = &env_tlb(env)->d[m];
+        size_t count = tlb_n_entries(fast);
+        for (size_t i = 0; i < count + CPU_VTLB_SIZE; i++) {
+            CPUTLBEntry *entry = i < count ? &fast->table[i] : &slow->vtable[i - count];
+            if (entry->addr_write == (target_ulong)-1) {
+                continue;
+            }
+            entry->addr_write = (target_ulong)-1;
+            if (i < count && tlb_entry_is_empty(entry)) {
+                tlb_n_used_entries_dec(env, m);
             }
         }
     }
@@ -1567,14 +1560,6 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
     uintptr_t index = tlb_index(env, mmu_idx, addr);
     CPUTLBEntry *entry = tlb_entry(env, mmu_idx, addr);
     void *p;
-    static int remap_fetch_trace;
-    bool trace_fetch = addr == 0x80000004 && remap_fetch_trace++ < 10;
-    if (trace_fetch) {
-        fprintf(stderr, "remap fetch begin code=%llx paddr=%llx addend=%llx\n",
-                (unsigned long long)entry->addr_code,
-                (unsigned long long)entry->paddr,
-                (unsigned long long)entry->addend);
-    }
 
     if (unlikely(!tlb_hit(uc, entry->addr_code, addr))) {
         if (!VICTIM_TLB_HIT(addr_code, addr)) {
@@ -1602,9 +1587,6 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
     }
 
     p = (void *)((uintptr_t)addr + entry->addend);
-    if (trace_fetch) {
-        fprintf(stderr, "remap fetch host %p\n", p);
-    }
     if (hostp) {
         *hostp = p;
     }
