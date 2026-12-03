@@ -1556,6 +1556,14 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
     uintptr_t index = tlb_index(env, mmu_idx, addr);
     CPUTLBEntry *entry = tlb_entry(env, mmu_idx, addr);
     void *p;
+    static int remap_fetch_trace;
+    bool trace_fetch = addr == 0x80000004 && remap_fetch_trace++ < 10;
+    if (trace_fetch) {
+        fprintf(stderr, "remap fetch begin code=%llx paddr=%llx addend=%llx\n",
+                (unsigned long long)entry->addr_code,
+                (unsigned long long)entry->paddr,
+                (unsigned long long)entry->addend);
+    }
 
     if (unlikely(!tlb_hit(uc, entry->addr_code, addr))) {
         if (!VICTIM_TLB_HIT(addr_code, addr)) {
@@ -1583,6 +1591,9 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
     }
 
     p = (void *)((uintptr_t)addr + entry->addend);
+    if (trace_fetch) {
+        fprintf(stderr, "remap fetch host %p\n", p);
+    }
     if (hostp) {
         *hostp = p;
     }
