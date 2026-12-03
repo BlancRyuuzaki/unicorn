@@ -319,6 +319,10 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
 
 void tlb_flush_by_mmuidx(CPUState *cpu, uint16_t idxmap)
 {
+    if (cpu->uc->embedder_ever_executed) {
+        fprintf(stderr, "global tlb flush mask=%x preserve=%d\n",
+                idxmap, cpu->uc->embedder_preserve_tlb);
+    }
     //if (cpu->created && !qemu_cpu_is_self(cpu)) {
     //    tlb_flush_by_mmuidx_async_work(cpu, RUN_ON_CPU_HOST_INT(idxmap));
     //} else {
