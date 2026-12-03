@@ -36,6 +36,9 @@
 #include <uc_priv.h>
 
 #include <glib_compat.h>
+#ifdef __linux__
+#include <execinfo.h>
+#endif
 
 /* DEBUG defines, enable DEBUG_TLB_LOG to log to the CPU_LOG_MMU target */
 /* #define DEBUG_TLB */
@@ -322,6 +325,10 @@ void tlb_flush_by_mmuidx(CPUState *cpu, uint16_t idxmap)
     if (cpu->uc->embedder_ever_executed) {
         fprintf(stderr, "global tlb flush mask=%x preserve=%d\n",
                 idxmap, cpu->uc->embedder_preserve_tlb);
+#ifdef __linux__
+        void *frames[8];
+        backtrace_symbols_fd(frames, backtrace(frames, 8), 2);
+#endif
     }
     //if (cpu->created && !qemu_cpu_is_self(cpu)) {
     //    tlb_flush_by_mmuidx_async_work(cpu, RUN_ON_CPU_HOST_INT(idxmap));
