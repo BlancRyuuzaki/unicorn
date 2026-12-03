@@ -741,6 +741,8 @@ void tlb_reset_dirty(CPUState *cpu, ram_addr_t start1, ram_addr_t length)
 void tcg_flush_physical_tlb(struct uc_struct *uc, uint64_t address, uint64_t size)
 {
     CPUArchState *env = uc->cpu->env_ptr;
+    fprintf(stderr, "remap flush range %llx+%llx\n",
+            (unsigned long long)address, (unsigned long long)size);
     for (int m = 0; m < NB_MMU_MODES; m++) {
         CPUTLBDescFast *fast = &env_tlb(env)->f[m];
         CPUTLBDesc *slow = &env_tlb(env)->d[m];
@@ -753,6 +755,13 @@ void tcg_flush_physical_tlb(struct uc_struct *uc, uint64_t address, uint64_t siz
             bool mmio = (entry->addr_read != (target_ulong)-1 && (entry->addr_read & TLB_MMIO)) ||
                         (entry->addr_write != (target_ulong)-1 && (entry->addr_write & TLB_MMIO));
             bool replaced = entry->paddr >= address && entry->paddr - address < size;
+            if (entry->addr_code != (target_ulong)-1) {
+                fprintf(stderr, "remap entry m=%d code=%llx read=%llx write=%llx paddr=%llx mmio=%d replaced=%d\n",
+                        m, (unsigned long long)entry->addr_code,
+                        (unsigned long long)entry->addr_read,
+                        (unsigned long long)entry->addr_write,
+                        (unsigned long long)entry->paddr, mmio, replaced);
+            }
             if (replaced ||
                 (mmio && (entry->addr_code == (target_ulong)-1 ||
                           (entry->addr_code & TLB_MMIO)))) {
