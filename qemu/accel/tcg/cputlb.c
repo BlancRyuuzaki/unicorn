@@ -752,11 +752,21 @@ void tcg_flush_physical_tlb(struct uc_struct *uc, uint64_t address, uint64_t siz
             }
             bool mmio = (entry->addr_read != (target_ulong)-1 && (entry->addr_read & TLB_MMIO)) ||
                         (entry->addr_write != (target_ulong)-1 && (entry->addr_write & TLB_MMIO));
-            if (mmio || (entry->paddr >= address && entry->paddr - address < size)) {
+            bool replaced = entry->paddr >= address && entry->paddr - address < size;
+            if (replaced ||
+                (mmio && (entry->addr_code == (target_ulong)-1 ||
+                          (entry->addr_code & TLB_MMIO)))) {
                 memset(entry, -1, sizeof(*entry));
                 if (i < count) {
                     tlb_n_used_entries_dec(env, m);
                 }
+            } else if (mmio) {
+                /* A direct instruction view can remain live while its data
+                 * paths use MMIO sections that the dispatch rebuild renumbers.
+                 * Refill those paths on demand without losing the executable
+                 * translation through the disappearing page-table alias. */
+                entry->addr_read = (target_ulong)-1;
+                entry->addr_write = (target_ulong)-1;
             }
         }
     }
